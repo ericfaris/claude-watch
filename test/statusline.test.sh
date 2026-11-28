@@ -42,7 +42,7 @@ has   "5h pct rounded"        "$out" "5h 12%"
 has   "5h countdown"          "$out" "(2h 0m)"
 has   "7d pct"                "$out" "7d 30%"
 has   "7d countdown"          "$out" "(2d 0h)"
-has   "ctx pct + tokens"      "$out" "ctx 20% (52k/200k)"
+has   "ctx pct + tokens"      "$out" "ctx 20% (51k/200k)"
 has   "model prefix stripped" "$out" "Opus 5.5"
 lacks "no warnings when calm" "$out" "⚠"
 
@@ -77,7 +77,7 @@ has   "7d on pace to hit limit" "$out" "7d 70% (3d 12h) ⚠ limit in ~1d 12h"
 out=$(render "$(fixture 5 9000 5 500000 79)")
 lacks "ctx below default warn" "$out" "compact soon"
 out=$(render "$(fixture 5 9000 5 500000 80)")
-has   "ctx at default warn"    "$out" "ctx 80% (52k/200k) ⚠ compact soon"
+has   "ctx at default warn"    "$out" "ctx 80% (51k/200k) ⚠ compact soon"
 out=$(render "$(fixture 5 9000 5 500000 60)" CLAUDE_WATCH_CTX_WARN=60)
 has   "custom warn threshold"  "$out" "compact soon"
 out=$(render "$(fixture 5 9000 5 500000 46)" CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=50)
@@ -251,7 +251,7 @@ out=$(render "$(cache '{"warm":false,"caching_observed":true}')")
 has   "cold without cost" "$out" "cache cold"
 lacks "cold without cost has no estimate" "$out" "re-read"
 
-# --- narrow terminals: drop URL, then shorten branch ---
+# --- narrow terminals: drop URL, then worktree, then shorten branch ---
 git -C "$repo" remote set-url origin git@github.com:someone/a-rather-long-repository-name.git
 git -C "$repo" checkout -q -b feature/a-very-long-branch-name-for-width
 wide=$(render "$(fixture 5 9000 5 500000 20 "$repo")" COLUMNS=200 | head -1)
@@ -264,6 +264,49 @@ has "tiny truncates branch" "$tiny" "…"
 if [ "$(printf '%s' "$tiny" | wc -m)" -le 36 ]; then pass=$((pass+1)); else fail=$((fail+1)); echo "FAIL: tiny line too wide: $tiny"; fi
 unset_cols=$(render "$(fixture 5 9000 5 500000 20 "$repo")" | head -1)
 has "no COLUMNS means no truncation" "$unset_cols" "github.com"
+
+# --- real payload (captured from Claude Code 2.1.332) ---
+real=$(cat test/fixtures/payload.json)
+out=$(render "$real")
+has   "real: model + effort"   "$out" "Sonnet 5.5 (medium)"
+has   "real: repo url"         "$(printf '%s' "$out" | head -1)" "claude-watch"
+has   "real: usage"            "$out" "5h 6% (2h 0m)"
+has   "real: ctx tokens match used_percentage inputs" "$out" "ctx 10% (97k/1000k)"
+has   "real: cache + hit ratio" "$out" "cache 4m 95% hit"
+lacks "real: calm" "$out" "⚠"
+# every field the script reads must be in the fixture, so doc drift fails here
+for f in .model.display_name .effort.level .workspace.current_dir .context_window.used_percentage \
+         .context_window.context_window_size .context_window.current_usage .rate_limits.five_hour.resets_at \
+         .prompt_cache.warm .prompt_cache.caching_observed .prompt_cache.hit_ratio .prompt_cache.recache_tokens_if_cold \
+         .workspace.repo.host .fast_mode; do
+  if jq -e "$f != null" test/fixtures/payload.json > /dev/null; then pass=$((pass+1)); else fail=$((fail+1)); echo "FAIL: fixture lacks $f"; fi
+done
+
+# --- repo / PR / worktree / fast / vim / spend / cache-miss fields ---
+git -C "$repo" checkout -q -b fieldsbr
+j() { printf '%s' "$real" | jq -c --arg d "$repo" '.workspace.current_dir=$d | '"$1"; }
+out=$(render "$(j '.workspace.repo={host:"gitlab.com",owner:"o",name:"r"}')" | head -1)
+has   "repo from payload, any host" "$out" "https://gitlab.com/o/r"
+out=$(render "$(j '.pr={number:42,url:"https://github.com/o/r/pull/42",review_state:"approved"}')" | head -1)
+has   "PR badge" "$out" "#42 approved"
+raw=$(render_raw "$(j '.pr={number:42,url:"https://github.com/o/r/pull/42",review_state:"changes_requested"}')")
+has   "PR red when changes requested" "$raw" $'\033[38;2;224;108;117m'
+has   "PR is an OSC 8 link" "$raw" $'\033]8;;https://github.com/o/r/pull/42\033\\#42 changes_requested'
+raw=$(CLAUDE_WATCH_LINKS=0 render_raw "$(j '.pr={number:42,url:"https://x/42"}')")
+lacks "links can be disabled" "$raw" $'\033]8'
+out=$(render "$(j '.worktree={name:"feat-a"}')" | head -1)
+has   "worktree marker" "$out" "wt:feat-a"
+out=$(render "$(j '.fast_mode=true')" | head -1)
+has   "fast mode tag" "$out" "(medium) fast"
+out=$(render "$(j '.vim={mode:"NORMAL"}')")
+has   "vim mode" "$out" "[NORMAL]"
+out=$(render "$(j '.rate_limits.spend_limit={used_percentage:41.6}')")
+has   "spend limit" "$out" "7d 1% (2d 0h) • spend 42%"
+has   "spend pct"   "$out" "spend 42%"
+out=$(render "$(j '.prompt_cache.warm=false | .prompt_cache.last_miss_cause="ttl_expired"')")
+has   "cold shows miss cause" "$out" "cache cold (ttl_expired), ~97k to re-read"
+out=$(render "$(j '.pr={number:7,review_state:"pending"} | .worktree={name:"w"}')" COLUMNS=60 | head -1)
+if [ "$(printf '%s' "$out" | wc -m)" -le 56 ]; then pass=$((pass+1)); else fail=$((fail+1)); echo "FAIL: PR+worktree line too wide: $out"; fi
 
 # --- effort ---
 out=$(render '{"model":{"display_name":"Claude Opus 5.5"},"effort":{"level":"high"},"workspace":{"current_dir":"'"$TMP/nogit"'"}}')

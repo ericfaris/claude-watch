@@ -47,15 +47,12 @@ CI (`.github/workflows/test.yml`) runs all of the above. After changing a script
 
 ## Open items (priority order)
 
-0. Not done from the 2026-11-28 docs review: use `workspace.repo.*` / `pr.*` / `worktree.*` fields (PR badge, OSC 8 links), `prompt_cache.hit_ratio`/`last_miss_cause`, `spend_limit`, `fast_mode`; check `ctx_used` (adds output tokens) vs `used_percentage` against a real payload.
-
-1. vandal-preachers still reads `ELEVENLABS_API_KEY` from `deploy/env/{campaign,frostscribe}.env`.
-   Switch it to a read-only mount of `~/.config/elevenlabs/api-key` plus `*_API_KEY_FILE`.
+1. Nothing blocking. (vandal-preachers already moved to the `ELEVENLABS_API_KEY_FILE` mount.)
 2. The hook's price table is an estimate (4.5 low/medium/high = 3/6/10, 22 with images or edits;
    upscale x2 ≈ 48; Ideogram 3/4 guessed at 3/6/9; video unpriced = 0). Correct drift with
    `set-left`.
-3. The `/v2/account/usage` line-item shape is a guess (`credits`, else `*usd_micros`). Verify it
-   if the endpoint ever starts returning data.
+3. The `/v2/account/usage` line-item shape is a guess (`credits`, else `*usd_micros`). Rechecked
+   2026-11-28: buckets still have empty `line_items`. Verify if it ever returns data.
 
 ## Decisions that may get revisited
 
@@ -66,6 +63,10 @@ CI (`.github/workflows/test.yml`) runs all of the above. After changing a script
   comes from the app-neutral ledger, so it survives apps going away.
 
 ## Gotchas
+
+- `test/fixtures/payload.json` is a real Claude Code 2.1.332 payload; the test asserts the fields the script reads exist in it. Refresh it when the docs add fields.
+- `ctx_used` excludes output tokens so `k/k` matches `used_percentage` (checked against a real payload).
+- `settings.json` sets `hideVimModeIndicator` because line 2 renders `[vim.mode]` itself.
 
 - Git output is cached in `~/.cache/claude-watch/git-<session_id>.sh` (5s TTL, keyed on dir); no `session_id` in the payload means no cache.
 - `refreshInterval: 30` is already set by `settings.json`/`install.sh`.

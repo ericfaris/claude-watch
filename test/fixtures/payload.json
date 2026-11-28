@@ -1,0 +1,75 @@
+{
+  "cwd": "/nonexistent/claude-watch",
+  "effort": {
+    "level": "medium"
+  },
+  "model": {
+    "id": "claude-sonnet-5-5",
+    "display_name": "Sonnet 5.5"
+  },
+  "workspace": {
+    "current_dir": "/nonexistent/claude-watch",
+    "project_dir": "/nonexistent/claude-watch",
+    "added_dirs": [],
+    "repo": {
+      "host": "github.com",
+      "owner": "ericfaris",
+      "name": "claude-watch"
+    }
+  },
+  "version": "2.1.332",
+  "output_style": {
+    "name": "default"
+  },
+  "cost": {
+    "total_cost_usd": 0.59,
+    "total_duration_ms": 71280139,
+    "total_api_duration_ms": 116321,
+    "total_lines_added": 0,
+    "total_lines_removed": 0
+  },
+  "context_window": {
+    "total_input_tokens": 97678,
+    "total_output_tokens": 124,
+    "context_window_size": 1000000,
+    "current_usage": {
+      "input_tokens": 2,
+      "output_tokens": 124,
+      "cache_creation_input_tokens": 357,
+      "cache_read_input_tokens": 97319
+    },
+    "used_percentage": 10,
+    "remaining_percentage": 90
+  },
+  "exceeds_200k_tokens": false,
+  "prompt_cache": {
+    "warm": true,
+    "caching_observed": true,
+    "ttl": "1h",
+    "expires_at": 1800000240,
+    "requests": 17,
+    "misses": 0,
+    "expected_rebuilds": 0,
+    "hit_ratio": 0.948971866513456,
+    "cache_write_tokens": 73897,
+    "miss_recache_tokens": 0,
+    "last_miss_at": null,
+    "last_miss_cause": null,
+    "miss_causes": {},
+    "recache_tokens_if_cold": 97678
+  },
+  "fast_mode": false,
+  "thinking": {
+    "enabled": true
+  },
+  "rate_limits": {
+    "five_hour": {
+      "used_percentage": 6,
+      "resets_at": 1800007200
+    },
+    "seven_day": {
+      "used_percentage": 1,
+      "resets_at": 1800172800
+    }
+  }
+}

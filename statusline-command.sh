@@ -10,7 +10,7 @@ fi
 # @sh quotes every value, so eval only ever assigns plain strings. Defaults
 # keep the script rendering if jq is missing or the payload is malformed.
 model="" effort="" dir="" five_h="" seven_d="" five_h_reset="" seven_d_reset=""
-used="" ctx_used="" ctx_total="" cache_warm="" cache_expires="" cache_observed="" cache_recache="" session_id=""
+used="" ctx_used="" ctx_total="" cache_warm="" cache_expires="" cache_observed="" cache_recache="" session_id="" repo_url="" pr_num="" pr_url="" pr_state="" wt_name="" fast="" vim_mode="" cache_hit="" cache_cause="" spend_pct=""
 eval "$(printf '%s' "$input" | jq -r '
   def int: if . == null then "" else floor end;
   @sh "model=\(.model.display_name // "" | sub("^Claude "; ""))",
@@ -22,12 +22,22 @@ eval "$(printf '%s' "$input" | jq -r '
   @sh "seven_d_reset=\(.rate_limits.seven_day.resets_at | int)",
   @sh "used=\(.context_window.used_percentage | if . == null then "" else round end)",
   @sh "ctx_used=\(.context_window.current_usage
-      | if . == null then "" else (.cache_read_input_tokens + .cache_creation_input_tokens + .input_tokens + .output_tokens) end)",
+      | if . == null then "" else (.cache_read_input_tokens + .cache_creation_input_tokens + .input_tokens) end)",
   @sh "ctx_total=\(.context_window.context_window_size | int)",
   @sh "cache_warm=\(.prompt_cache.warm | if . == null then "" else tostring end)",
   @sh "cache_expires=\(.prompt_cache.expires_at | int)",
   @sh "cache_observed=\(.prompt_cache.caching_observed | if . == null then "" else tostring end)",
   @sh "cache_recache=\(.prompt_cache.recache_tokens_if_cold | int)",
+  @sh "cache_hit=\(.prompt_cache.hit_ratio | if . == null then "" else (. * 100 | round) end)",
+  @sh "cache_cause=\(.prompt_cache.last_miss_cause // "" | tostring | gsub("[^A-Za-z0-9_ -]"; ""))",
+  @sh "repo_url=\(.workspace.repo | if . == null or .host == null or .owner == null or .name == null then "" else "https://\(.host)/\(.owner)/\(.name)" end)",
+  @sh "pr_num=\(.pr.number // "")",
+  @sh "pr_url=\(.pr.url // "")",
+  @sh "pr_state=\(.pr.review_state // "")",
+  @sh "wt_name=\(.worktree.name // "")",
+  @sh "fast=\(.fast_mode // false | tostring)",
+  @sh "vim_mode=\(.vim.mode // "")",
+  @sh "spend_pct=\(.rate_limits.spend_limit.used_percentage | if . == null then "" else round end)",
   @sh "session_id=\(.session_id // "" | gsub("[^A-Za-z0-9_-]"; ""))"
 ')"
 
@@ -43,6 +53,8 @@ if [ -n "$effort" ]; then
       ;;
   esac
 fi
+
+[ "$fast" = "true" ] && model="${model} fast"
 
 # --- folder ---
 dir_name=$(basename "$dir")
@@ -94,7 +106,8 @@ if [ -z "$git_hit" ]; then
         gsub(/'\''/, "", head)
         printf "branch='\''%s'\'' staged=%d modified=%d untracked=%d ahead=%d behind=%d\n", head, s, m, u, ahead, behind
       }')"
-    remote_url=$(git -C "$dir" remote get-url origin 2>/dev/null)
+    remote_url=""
+    [ -z "$repo_url" ] && remote_url=$(git -C "$dir" remote get-url origin 2>/dev/null)
     case "$remote_url" in
       *github.com*)
         github_url=$(echo "$remote_url" \
@@ -119,6 +132,15 @@ if [ -z "$git_hit" ]; then
     find "$cache_dir" -maxdepth 1 -name 'git-*.sh' -mtime +1 -delete 2> /dev/null
   fi
 fi
+
+# Claude Code's own repo info (any host) wins over the parsed remote.
+[ -n "$repo_url" ] && [ -n "$branch" ] && github_url=$repo_url
+
+# OSC 8 hyperlink: link <url> <text>. CLAUDE_WATCH_LINKS=0 turns them off.
+link() {
+  if [ "${CLAUDE_WATCH_LINKS:-1}" = "0" ] || [ -z "$1" ]; then printf '%s' "$2"
+  else printf '\033]8;;%s\033\\%s\033]8;;\033\\' "$1" "$2"; fi
+}
 
 # --- usage stats (5h / 7d), piped by Claude Code as .rate_limits ---
 # resets_at is epoch seconds (now_epoch is set above; CLAUDE_WATCH_NOW overrides it for tests).
@@ -164,6 +186,7 @@ burn_eta() {
 
 # --- burn-rate color: sets $color; gray under 70%, yellow 70-89%, red 90%+ ---
 GRAY="\033[38;2;156;162;175m"
+GREEN="\033[38;2;152;195;121m"
 YELLOW="\033[38;2;229;192;123m"
 RED="\033[38;2;224;108;117m"
 color_for_pct() {
@@ -200,9 +223,11 @@ if [ -n "$cache_warm" ] && [ "$cache_observed" != "false" ]; then
   cache_left=$(( ${cache_expires:-0} - now_epoch ))
   if [ "$cache_warm" = "true" ] && [ -n "$cache_expires" ] && [ "$cache_left" -gt 0 ]; then
     cache_str="cache $(fmt_duration "$cache_left")"
+    [ -n "$cache_hit" ] && cache_str="$cache_str ${cache_hit}% hit"
     if [ "$cache_left" -le 60 ]; then cache_color=$YELLOW; else cache_color=$GRAY; fi
   else
     cache_str="cache cold"
+    [ -n "$cache_cause" ] && cache_str="$cache_str ($cache_cause)"
     [ "${cache_recache:-0}" -gt 0 ] && cache_str="$cache_str, ~$(fmt_k "$cache_recache") to re-read"
     cache_color=$RED
   fi
@@ -256,11 +281,20 @@ WARN="\033[1m${RED}"
 # --- width: keep line 1 within COLUMNS-4 (docs: stay 4 columns under) ---
 # Drop the GitHub URL first, then shorten the branch. Lengths are a safe
 # overestimate under a non-UTF-8 locale.
+pr_str=""
+if [ -n "$pr_num" ]; then
+  pr_str="#$pr_num"
+  [ -n "$pr_state" ] && pr_str="$pr_str $pr_state"
+fi
+wt_str=""
+[ -n "$wt_name" ] && wt_str="wt:$wt_name"
 vlen() { printf '%s' "$1" | wc -m | tr -d ' '; }
 if [ "${COLUMNS:-0}" -gt 0 ] 2> /dev/null; then
   max_w=$(( COLUMNS - 4 ))
   l1_w=$(( $(vlen "$model") + 3 + $(vlen "$dir_name") ))
   [ -n "$in_container" ] && l1_w=$(( l1_w + 14 ))
+  [ -n "$pr_str" ] && l1_w=$(( l1_w + 3 + $(vlen "$pr_str") ))
+  [ -n "$wt_str" ] && l1_w=$(( l1_w + 3 + $(vlen "$wt_str") ))
   glyph_w=0
   [ -n "$git_glyphs" ] && glyph_w=$(( 1 + $(vlen "$(printf '%b' "$git_glyphs")") ))
   url_w=0
@@ -269,10 +303,13 @@ if [ "${COLUMNS:-0}" -gt 0 ] 2> /dev/null; then
   [ -n "$branch" ] && br_w=$(( 3 + $(vlen "$branch") + glyph_w ))
   if [ $(( l1_w + br_w + url_w )) -gt "$max_w" ]; then
     github_url=""
+    if [ $(( l1_w + br_w )) -gt "$max_w" ] && [ -n "$wt_str" ]; then
+      l1_w=$(( l1_w - 3 - $(vlen "$wt_str") )); wt_str=""
+    fi
     if [ $(( l1_w + br_w )) -gt "$max_w" ] && [ -n "$branch" ]; then
       keep=$(( max_w - l1_w - 3 - glyph_w - 1 ))
       [ "$keep" -lt 8 ] && keep=8
-      branch="$(printf '%s' "$branch" | cut -c1-"$keep")…"
+      [ "$(vlen "$branch")" -gt "$keep" ] && branch="$(printf '%s' "$branch" | cut -c1-"$keep")…"
     fi
   fi
 fi
@@ -292,9 +329,22 @@ if [ -n "$branch" ]; then
     printf " \033[2m\033[38;2;156;162;175m%b\033[0m" "$git_glyphs"
   fi
 fi
+if [ -n "$wt_str" ]; then
+  printf "%b" "$SEP"
+  printf "\033[38;2;156;162;175m%s\033[0m" "$wt_str"
+fi
+if [ -n "$pr_str" ]; then
+  printf "%b" "$SEP"
+  case "$pr_state" in
+    approved) pr_color=$GREEN ;;
+    changes_requested) pr_color=$RED ;;
+    *) pr_color=$YELLOW ;;
+  esac
+  printf "%b" "$pr_color"; link "$pr_url" "$pr_str"; printf "\033[0m"
+fi
 if [ -n "$github_url" ]; then
   printf "%b" "$SEP"
-  printf "\033[38;2;156;162;175m%s\033[0m" "$github_url"
+  printf "\033[38;2;156;162;175m"; link "$github_url" "$github_url"; printf "\033[0m"
 fi
 
 # line 2: usage | ctx
@@ -320,6 +370,11 @@ if [ -n "$seven_d" ]; then
   eta=$(burn_eta "$seven_d" "$seven_d_reset" 604800)
   [ -n "$eta" ] && printf " %b\xe2\x9a\xa0 limit in ~%s\033[0m" "$WARN" "$eta"
 fi
+if [ -n "$spend_pct" ]; then
+  { [ -n "$five_h" ] || [ -n "$seven_d" ]; } && printf "%b" "$SEP"
+  color_for_pct "$spend_pct"
+  printf "%bspend %s%%\033[0m" "$color" "$spend_pct"
+fi
 if [ -n "$used" ]; then
   color_for_pct "$used"; ctx_color=$color
   printf "\033[90m | \033[0m"
@@ -330,6 +385,11 @@ fi
 if [ -n "$cache_str" ]; then
   printf "\033[90m | \033[0m"
   printf "%b%s\033[0m" "$cache_color" "$cache_str"
+fi
+
+if [ -n "$vim_mode" ]; then
+  printf "\033[90m | \033[0m"
+  printf "\033[38;2;156;162;175m[%s]\033[0m" "$vim_mode"
 fi
 
 # line 3: ideogram credits • elevenlabs characters, colored by share used
