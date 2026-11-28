@@ -47,6 +47,8 @@ CI (`.github/workflows/test.yml`) runs all of the above. After changing a script
 
 ## Open items (priority order)
 
+0. Not done from the 2026-11-28 docs review: use `workspace.repo.*` / `pr.*` / `worktree.*` fields (PR badge, OSC 8 links), `prompt_cache.hit_ratio`/`last_miss_cause`, `spend_limit`, `fast_mode`; check `ctx_used` (adds output tokens) vs `used_percentage` against a real payload.
+
 1. vandal-preachers still reads `ELEVENLABS_API_KEY` from `deploy/env/{campaign,frostscribe}.env`.
    Switch it to a read-only mount of `~/.config/elevenlabs/api-key` plus `*_API_KEY_FILE`.
 2. The hook's price table is an estimate (4.5 low/medium/high = 3/6/10, 22 with images or edits;
@@ -64,6 +66,9 @@ CI (`.github/workflows/test.yml`) runs all of the above. After changing a script
   comes from the app-neutral ledger, so it survives apps going away.
 
 ## Gotchas
+
+- Git output is cached in `~/.cache/claude-watch/git-<session_id>.sh` (5s TTL, keyed on dir); no `session_id` in the payload means no cache.
+- `refreshInterval: 30` is already set by `settings.json`/`install.sh`.
 
 - A statusline render must never block on the network: only the cache is read, and the fetcher
   is detached and holds a mkdir lock (stale after 60s).

@@ -10,7 +10,7 @@ fi
 # @sh quotes every value, so eval only ever assigns plain strings. Defaults
 # keep the script rendering if jq is missing or the payload is malformed.
 model="" effort="" dir="" five_h="" seven_d="" five_h_reset="" seven_d_reset=""
-used="" ctx_used="" ctx_total="" cache_warm="" cache_expires=""
+used="" ctx_used="" ctx_total="" cache_warm="" cache_expires="" cache_observed="" cache_recache="" session_id=""
 eval "$(printf '%s' "$input" | jq -r '
   def int: if . == null then "" else floor end;
   @sh "model=\(.model.display_name // "" | sub("^Claude "; ""))",
@@ -25,7 +25,10 @@ eval "$(printf '%s' "$input" | jq -r '
       | if . == null then "" else (.cache_read_input_tokens + .cache_creation_input_tokens + .input_tokens + .output_tokens) end)",
   @sh "ctx_total=\(.context_window.context_window_size | int)",
   @sh "cache_warm=\(.prompt_cache.warm | if . == null then "" else tostring end)",
-  @sh "cache_expires=\(.prompt_cache.expires_at | int)"
+  @sh "cache_expires=\(.prompt_cache.expires_at | int)",
+  @sh "cache_observed=\(.prompt_cache.caching_observed | if . == null then "" else tostring end)",
+  @sh "cache_recache=\(.prompt_cache.recache_tokens_if_cold | int)",
+  @sh "session_id=\(.session_id // "" | gsub("[^A-Za-z0-9_-]"; ""))"
 ')"
 
 # --- reasoning effort ---
@@ -53,40 +56,72 @@ github_url=""
 git_glyphs=""
 git_timeout=""
 command -v timeout > /dev/null 2>&1 && git_timeout="timeout ${CLAUDE_WATCH_GIT_TIMEOUT:-1}"
-porcelain=$($git_timeout git --no-optional-locks -C "$dir" status --porcelain=v2 --branch 2>/dev/null)
-if [ -n "$porcelain" ]; then
-  staged=0 modified=0 untracked=0 ahead=0 behind=0
-  eval "$(printf '%s\n' "$porcelain" | awk '
-    /^# branch.oid /  { oid = substr($3, 1, 7) }
-    /^# branch.head / { head = $3 }
-    /^# branch.ab /   { ahead = substr($3, 2); behind = substr($4, 2) }
-    /^[12u] /         { if (substr($2, 1, 1) != ".") s++; if (substr($2, 2, 1) != ".") m++ }
-    /^\? /            { u++ }
-    END {
-      if (head == "(detached)") head = oid
-      gsub(/'\''/, "", head)
-      printf "branch='\''%s'\'' staged=%d modified=%d untracked=%d ahead=%d behind=%d\n", head, s, m, u, ahead, behind
-    }')"
-  remote_url=$(git -C "$dir" remote get-url origin 2>/dev/null)
-  case "$remote_url" in
-    *github.com*)
-      github_url=$(echo "$remote_url" \
-        | sed 's|git@github.com:|https://github.com/|' \
-        | sed 's|\.git$||')
-      ;;
-  esac
+now_epoch=${CLAUDE_WATCH_NOW:-$(date -u "+%s")}
 
-  [ "$staged" -gt 0 ] && git_glyphs="${git_glyphs} +${staged}"
-  [ "$modified" -gt 0 ] && git_glyphs="${git_glyphs} ~${modified}"
-  [ "$untracked" -gt 0 ] && git_glyphs="${git_glyphs} ?${untracked}"
-  [ "$ahead" -gt 0 ] && git_glyphs="${git_glyphs} \xe2\x86\x91${ahead}"
-  [ "$behind" -gt 0 ] && git_glyphs="${git_glyphs} \xe2\x86\x93${behind}"
-  git_glyphs=${git_glyphs# }
+# Git output is cached per session for CLAUDE_WATCH_GIT_TTL seconds (default 5)
+# so the render burst around each message forks git once. The entry records the
+# directory it was taken in, so a `cd` invalidates it.
+cache_dir=${CLAUDE_WATCH_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/claude-watch}
+git_cache=""
+[ -n "$session_id" ] && git_cache="$cache_dir/git-$session_id.sh"
+sq() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
+
+git_hit=""
+if [ -n "$git_cache" ] && [ -f "$git_cache" ]; then
+  c_ts="" c_dir=""
+  # shellcheck disable=SC1090
+  . "$git_cache" 2> /dev/null
+  if [ "$c_dir" = "$dir" ] && [ -n "$c_ts" ] && [ $(( now_epoch - c_ts )) -ge 0 ] \
+    && [ $(( now_epoch - c_ts )) -lt "${CLAUDE_WATCH_GIT_TTL:-5}" ]; then
+    git_hit="1"
+  else
+    branch="" github_url="" git_glyphs=""
+  fi
+fi
+
+if [ -z "$git_hit" ]; then
+  porcelain=$($git_timeout git --no-optional-locks -C "$dir" status --porcelain=v2 --branch 2>/dev/null)
+  if [ -n "$porcelain" ]; then
+    staged=0 modified=0 untracked=0 ahead=0 behind=0
+    eval "$(printf '%s\n' "$porcelain" | awk '
+      /^# branch.oid /  { oid = substr($3, 1, 7) }
+      /^# branch.head / { head = $3 }
+      /^# branch.ab /   { ahead = substr($3, 2); behind = substr($4, 2) }
+      /^[12u] /         { if (substr($2, 1, 1) != ".") s++; if (substr($2, 2, 1) != ".") m++ }
+      /^\? /            { u++ }
+      END {
+        if (head == "(detached)") head = oid
+        gsub(/'\''/, "", head)
+        printf "branch='\''%s'\'' staged=%d modified=%d untracked=%d ahead=%d behind=%d\n", head, s, m, u, ahead, behind
+      }')"
+    remote_url=$(git -C "$dir" remote get-url origin 2>/dev/null)
+    case "$remote_url" in
+      *github.com*)
+        github_url=$(echo "$remote_url" \
+          | sed 's|git@github.com:|https://github.com/|' \
+          | sed 's|\.git$||')
+        ;;
+    esac
+
+    [ "$staged" -gt 0 ] && git_glyphs="${git_glyphs} +${staged}"
+    [ "$modified" -gt 0 ] && git_glyphs="${git_glyphs} ~${modified}"
+    [ "$untracked" -gt 0 ] && git_glyphs="${git_glyphs} ?${untracked}"
+    [ "$ahead" -gt 0 ] && git_glyphs="${git_glyphs} \xe2\x86\x91${ahead}"
+    [ "$behind" -gt 0 ] && git_glyphs="${git_glyphs} \xe2\x86\x93${behind}"
+    git_glyphs=${git_glyphs# }
+  fi
+  if [ -n "$git_cache" ] && mkdir -p "$cache_dir" 2> /dev/null; then
+    {
+      printf 'c_ts=%s\nc_dir=%s\nbranch=%s\ngithub_url=%s\ngit_glyphs=%s\n' \
+        "$now_epoch" "$(sq "$dir")" "$(sq "$branch")" "$(sq "$github_url")" "$(sq "$git_glyphs")"
+    } > "$git_cache.$$" 2> /dev/null && mv "$git_cache.$$" "$git_cache" 2> /dev/null
+    # drop entries from sessions that ended
+    find "$cache_dir" -maxdepth 1 -name 'git-*.sh' -mtime +1 -delete 2> /dev/null
+  fi
 fi
 
 # --- usage stats (5h / 7d), piped by Claude Code as .rate_limits ---
-# resets_at is epoch seconds. CLAUDE_WATCH_NOW overrides the clock (tests).
-now_epoch=${CLAUDE_WATCH_NOW:-$(date -u "+%s")}
+# resets_at is epoch seconds (now_epoch is set above; CLAUDE_WATCH_NOW overrides it for tests).
 
 # --- fmt_duration: seconds -> "2d 3h" / "3h 12m" / "12m" ---
 fmt_duration() {
@@ -147,21 +182,6 @@ if [ -n "$used" ] && [ -n "$ctx_used" ] && [ -n "$ctx_total" ]; then
   ctx_tokens_str="$(( ctx_used / 1000 ))k/$(( ctx_total / 1000 ))k"
 fi
 
-# --- prompt cache: time until the cache goes cold ---
-# Sending before it expires reuses the cached prefix; after, the whole context
-# is re-read at full price. Yellow in the last minute, red once cold.
-cache_str=""
-if [ -n "$cache_warm" ]; then
-  cache_left=$(( ${cache_expires:-0} - now_epoch ))
-  if [ "$cache_warm" = "true" ] && [ -n "$cache_expires" ] && [ "$cache_left" -gt 0 ]; then
-    cache_str="cache $(fmt_duration "$cache_left")"
-    if [ "$cache_left" -le 60 ]; then cache_color=$YELLOW; else cache_color=$GRAY; fi
-  else
-    cache_str="cache cold"
-    cache_color=$RED
-  fi
-fi
-
 # --- fmt_k: 12345 -> "12k", 2400 -> "2.4k", 999 -> "999" ---
 fmt_k() {
   n=${1#-}; sign=${1%"$n"}
@@ -169,6 +189,24 @@ fmt_k() {
   elif [ "$n" -ge 1000 ]; then echo "${sign}$(( n / 1000 )).$(( n % 1000 / 100 ))k"
   else echo "$1"; fi
 }
+
+# --- prompt cache: time until the cache goes cold ---
+# Sending before it expires reuses the cached prefix; after, the whole context
+# is re-read at full price. Yellow in the last minute, red once cold.
+cache_str=""
+# caching_observed=false means this session never wrote a cache (short prompts,
+# caching off): "cold" would be a false alarm, so show nothing.
+if [ -n "$cache_warm" ] && [ "$cache_observed" != "false" ]; then
+  cache_left=$(( ${cache_expires:-0} - now_epoch ))
+  if [ "$cache_warm" = "true" ] && [ -n "$cache_expires" ] && [ "$cache_left" -gt 0 ]; then
+    cache_str="cache $(fmt_duration "$cache_left")"
+    if [ "$cache_left" -le 60 ]; then cache_color=$YELLOW; else cache_color=$GRAY; fi
+  else
+    cache_str="cache cold"
+    [ "${cache_recache:-0}" -gt 0 ] && cache_str="$cache_str, ~$(fmt_k "$cache_recache") to re-read"
+    cache_color=$RED
+  fi
+fi
 
 # --- ideogram / elevenlabs usage (line 3) ---
 # Read from a cache that usage-fetch.sh refreshes in the background once it's
@@ -214,6 +252,30 @@ fi
 # --- assemble output ---
 SEP="\033[90m • \033[0m"
 WARN="\033[1m${RED}"
+
+# --- width: keep line 1 within COLUMNS-4 (docs: stay 4 columns under) ---
+# Drop the GitHub URL first, then shorten the branch. Lengths are a safe
+# overestimate under a non-UTF-8 locale.
+vlen() { printf '%s' "$1" | wc -m | tr -d ' '; }
+if [ "${COLUMNS:-0}" -gt 0 ] 2> /dev/null; then
+  max_w=$(( COLUMNS - 4 ))
+  l1_w=$(( $(vlen "$model") + 3 + $(vlen "$dir_name") ))
+  [ -n "$in_container" ] && l1_w=$(( l1_w + 14 ))
+  glyph_w=0
+  [ -n "$git_glyphs" ] && glyph_w=$(( 1 + $(vlen "$(printf '%b' "$git_glyphs")") ))
+  url_w=0
+  [ -n "$github_url" ] && url_w=$(( 3 + $(vlen "$github_url") ))
+  br_w=0
+  [ -n "$branch" ] && br_w=$(( 3 + $(vlen "$branch") + glyph_w ))
+  if [ $(( l1_w + br_w + url_w )) -gt "$max_w" ]; then
+    github_url=""
+    if [ $(( l1_w + br_w )) -gt "$max_w" ] && [ -n "$branch" ]; then
+      keep=$(( max_w - l1_w - 3 - glyph_w - 1 ))
+      [ "$keep" -lt 8 ] && keep=8
+      branch="$(printf '%s' "$branch" | cut -c1-"$keep")…"
+    fi
+  fi
+fi
 
 # line 1: model | folder • branch
 if [ -n "$in_container" ]; then

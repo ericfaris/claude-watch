@@ -14,7 +14,7 @@ export CLAUDE_WATCH_CACHE_DIR="$TMP/cache" CLAUDE_WATCH_FETCHER="$TMP/no-fetcher
 render() {
   json=$1; shift
   printf '%s' "$json" | env -u CLAUDE_AUTOCOMPACT_PCT_OVERRIDE -u CLAUDE_WATCH_CTX_WARN \
-    -u REMOTE_CONTAINERS -u CLAUDE_WATCH_SERVICES CLAUDE_WATCH_NOW=$NOW "$@" bash "$SCRIPT" \
+    -u REMOTE_CONTAINERS -u CLAUDE_WATCH_SERVICES -u COLUMNS CLAUDE_WATCH_NOW=$NOW "$@" bash "$SCRIPT" \
     | sed 's/\x1b\[[0-9;]*m//g'
 }
 render_raw() {
@@ -222,6 +222,48 @@ has "payload rendered literally" "$out" '$(touch'
 # --- container badge ---
 out=$(render "$(fixture 5 9000 5 500000 20)" REMOTE_CONTAINERS=1)
 has "container badge" "$out" "⬢ container"
+
+# --- git cache: keyed on session_id, TTL, invalidated by cd ---
+gfix() { fixture 5 9000 5 500000 20 "$1" | jq -c '. + {session_id: "sess-1"}'; }
+rm -rf "$TMP/cache"; git -C "$repo" checkout -q main 2>/dev/null; git -C "$repo" checkout -q -b cachebr
+out=$(render "$(gfix "$repo")")
+has "git cache first render" "$out" "cachebr"
+ls "$TMP/cache"/git-sess-1.sh > /dev/null 2>&1 && pass=$((pass+1)) || { fail=$((fail+1)); echo "FAIL: git cache file not written"; }
+git -C "$repo" checkout -q -b cachebr2
+out=$(render "$(gfix "$repo")")
+has   "fresh cache served"      "$out" "cachebr"
+lacks "fresh cache hides change" "$out" "cachebr2"
+out=$(render "$(gfix "$repo")" CLAUDE_WATCH_NOW=$((NOW+6)))
+has "expired cache refetches" "$out" "cachebr2"
+git -C "$repo" checkout -q -b cachebr3
+out=$(render "$(gfix "$TMP/nogit")")
+lacks "cd invalidates cache" "$(printf '%s' "$out" | head -1)" "cachebr"
+out=$(render "$(fixture 5 9000 5 500000 20 "$repo")")
+has "no session_id means no cache" "$out" "cachebr3"
+rm -rf "$TMP/cache"
+
+# --- prompt cache: never-observed sessions, recache cost ---
+out=$(render "$(cache '{"warm":false,"caching_observed":false}')")
+lacks "unobserved cache not flagged cold" "$out" "cache"
+out=$(render "$(cache '{"warm":false,"caching_observed":true,"recache_tokens_if_cold":184000}')")
+has "cold shows recache cost" "$out" "cache cold, ~184k to re-read"
+out=$(render "$(cache '{"warm":false,"caching_observed":true}')")
+has   "cold without cost" "$out" "cache cold"
+lacks "cold without cost has no estimate" "$out" "re-read"
+
+# --- narrow terminals: drop URL, then shorten branch ---
+git -C "$repo" remote set-url origin git@github.com:someone/a-rather-long-repository-name.git
+git -C "$repo" checkout -q -b feature/a-very-long-branch-name-for-width
+wide=$(render "$(fixture 5 9000 5 500000 20 "$repo")" COLUMNS=200 | head -1)
+has "wide keeps URL" "$wide" "https://github.com/someone/a-rather-long-repository-name"
+mid=$(render "$(fixture 5 9000 5 500000 20 "$repo")" COLUMNS=70 | head -1)
+lacks "narrow drops URL" "$mid" "github.com"
+has   "narrow keeps branch" "$mid" "feature/a-very-long-branch-name-for-width"
+tiny=$(render "$(fixture 5 9000 5 500000 20 "$repo")" COLUMNS=40 | head -1)
+has "tiny truncates branch" "$tiny" "…"
+if [ "$(printf '%s' "$tiny" | wc -m)" -le 36 ]; then pass=$((pass+1)); else fail=$((fail+1)); echo "FAIL: tiny line too wide: $tiny"; fi
+unset_cols=$(render "$(fixture 5 9000 5 500000 20 "$repo")" | head -1)
+has "no COLUMNS means no truncation" "$unset_cols" "github.com"
 
 # --- effort ---
 out=$(render '{"model":{"display_name":"Claude Opus 5.5"},"effort":{"level":"high"},"workspace":{"current_dir":"'"$TMP/nogit"'"}}')
